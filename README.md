@@ -15,6 +15,21 @@ echo -n "$NEW" | ssh -p 2222 broker write prod/api/password   # value on stdin
 Exit status: `0` ok, `1` not found or not permitted (deliberately the same),
 `2` backend error, `64` usage error.
 
+**On NixOS** the repository also ships a module that turns this into secret
+management for a fleet: each host fetches the secrets it is allowed, writes
+them to files, and restarts the services that use them when a value changes.
+No secret is stored in your configuration repository, encrypted or otherwise.
+
+```nix
+services.secretBrokerClient.files.caddy-cloudflare = {
+  path = "/var/lib/caddy-secrets/cloudflare.env";
+  env.CF_API_TOKEN = "caddy-cloudflare/password";   # 1Password <item>/<field>
+  units = [ "caddy.service" ];
+};
+```
+
+See [Secrets on NixOS](#secrets-on-nixos).
+
 ## How access is decided
 
 1. **Who.** A user certificate signed by one of `trusted_cas` yields the
@@ -139,39 +154,81 @@ error.
 - **Several replicas** each keep their own replay cache, so a captured proof
   could be replayed once per replica within its sixty seconds.
 
-## NixOS client
+## Secrets on NixOS
 
-The flake exports a NixOS module that builds files from secrets and puts them
-where services already read them. Each host authenticates with its SSH host key,
-so whitelist its fingerprint (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`)
-and give that principal a `read` rule.
+The flake exports a NixOS module, `nixosModules.client`. A host declares which
+files it needs and which 1Password fields go into them; the module fetches them
+through the broker and keeps them current.
+
+- **Nothing secret in the repository.** The configuration names items and
+  fields. The values live only in 1Password and on the hosts allowed to read
+  them.
+- **No extra key to distribute.** A host authenticates with the SSH host key it
+  already has.
+- **Rotation is editing the item.** Hosts pick the new value up at their next
+  hourly fetch and restart the services that use it.
+- **Per-host scope.** What a host can read is decided by the broker's rules and
+  the items' tags, not by what its configuration asks for.
+
+### 1. Let the host in, on the broker
+
+Whitelist the host's key and give it a `read` rule. Get the fingerprint with
+`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the host.
+
+```yaml
+whitelist:
+  - fingerprint: "SHA256:..."        # web1's host key
+    principals: [web1]
+rules:
+  - principals: [web1]
+    vault: prod
+    tags: [web]                      # web1 reads items tagged "web" and nothing else
+    access: [read]
+```
+
+### 2. Declare the files, on the host
 
 ```nix
 {
   inputs.ssh-secret-broker.url = "github:tlamadon/ssh-secret-broker";
 
-  # in a host's modules:
+  # in the host's modules:
   imports = [ inputs.ssh-secret-broker.nixosModules.client ];
 
   services.secretBrokerClient = {
     host = "broker.example.net";
     hostPublicKey = "ssh-ed25519 AAAA...";    # the broker's host_key.pub, pinned
     vault = "prod";
+
+    # An environment file: one KEY=value line per entry.
     files.caddy-cloudflare = {
       path = "/var/lib/caddy-secrets/cloudflare.env";
       env.CF_API_TOKEN = "caddy-cloudflare/password";   # <item>/<field>
       units = [ "caddy.service" ];
     };
+
+    # A file holding one bare value.
+    files.backup-passphrase = {
+      path = "/var/lib/backup-secrets/passphrase";
+      value = "backup/password";
+      owner = "backup";
+      units = [ "backup.service" ];
+    };
   };
+
+  # The services read the files as they would any other.
+  systemd.services.caddy.serviceConfig.EnvironmentFile =
+    "/var/lib/caddy-secrets/cloudflare.env";
 }
 ```
 
-`env` writes `KEY=value` lines; `value = "<item>/<field>"` writes the bare value
-as the whole file. Each file gets a unit, `secret-broker-fetch-<name>`, that
-runs before the listed units start and again every hour (`refresh`).
+### What you get
+
+Each file gets a unit, `secret-broker-fetch-<name>`, that runs before the units
+listed in `units` start and again on a timer.
 
 - **Content changed:** the file is replaced atomically and the listed units are
-  restarted. Rotating a secret is editing the item.
+  restarted.
 - **Fetch failed** (broker or backend unreachable, item missing or out of scope,
   empty value): the file is left exactly as it was and the fetch unit fails. The
   consumers start anyway, on the last good copy. The broker caches nothing, so
@@ -189,6 +246,25 @@ runs before the listed units start and again every hour (`refresh`).
 Values are written unquoted. That suits tokens; a value with quotes, backslashes
 or leading and trailing spaces is read differently by systemd's
 `EnvironmentFile` and docker's `env_file`.
+
+### Options
+
+Under `services.secretBrokerClient`:
+
+| Option | Default | |
+|---|---|---|
+| `host` | required | Name the broker is reached at |
+| `port` | `2222` | |
+| `hostPublicKey` | required | The broker's SSH host key, pinned |
+| `vault` | required | Vault the items are read from |
+| `identityFile` | `/etc/ssh/ssh_host_ed25519_key` | Key the host authenticates with |
+| `refresh` | `"hourly"` | systemd `OnCalendar` expression; `null` fetches only when a consumer starts |
+| `after` | `[ ]` | Extra units to order the fetch after, such as a VPN |
+| `files.<name>.path` | required | Where to write the file |
+| `files.<name>.env` | `{ }` | Variable name to `<item>/<field>` |
+| `files.<name>.value` | `null` | Instead of `env`: one `<item>/<field>` as the whole file |
+| `files.<name>.owner`, `group`, `mode` | `root`, `root`, `0400` | |
+| `files.<name>.units` | `[ ]` | Units that read the file |
 
 The work is done by [`nix/fetch.sh`](nix/fetch.sh), also exported as the
 `secret-broker-fetch` package for use outside NixOS.
@@ -242,6 +318,20 @@ are never logged.
 - Clients must verify the broker's host key (`known_hosts`), otherwise a
   man-in-the-middle can receive the values they write.
 - The audit log names vaults, items and fields. Treat it as sensitive metadata.
+
+## Roadmap
+
+- **Move into voussh.** The broker and
+  [voussh](https://github.com/tlamadon/voussh) are released and upgraded
+  together and share identities, so the plan is one repository, one binary and
+  one image, with the broker as an optional part of voussh that is off unless
+  configured. Its listeners stay on their own ports, and it can still run alone
+  against pinned keys. The NixOS module moves with it, and this repository will
+  then be archived with a pointer.
+- **Separate token identities from SSH principals.** Rules will name token
+  subjects and roles in their own fields, so an SSH principal can never match a
+  rule written for tokens. See the shared namespace note under
+  [HTTP access](#http-access-with-voussh-tokens).
 
 ## Development
 
